@@ -175,7 +175,12 @@ static void explain_unroutable_arc(Context *ctx, NetInfo *net, const PortRef &us
         fseen.insert(source);
         bool reached = false;
         size_t idx = 0;
-        const size_t cap = 200000;
+        // NEXTPNR_EXPLAIN_ARC_CAP bounds the search. The default is a safety
+        // valve, not an answer: "not reachable" is only meaningful if the
+        // search EXHAUSTED rather than hit the cap, and the two are reported
+        // differently below for exactly that reason.
+        const char *cap_env = getenv("NEXTPNR_EXPLAIN_ARC_CAP");
+        const size_t cap = (cap_env != nullptr && atoi(cap_env) > 0) ? size_t(atoi(cap_env)) : 200000;
         int hops_to_sink = -1;
         std::unordered_map<WireId, int> depth_of;
         depth_of[source] = 0;
@@ -204,8 +209,12 @@ static void explain_unroutable_arc(Context *ctx, NetInfo *net, const PortRef &us
             log_info("  FORWARD REACHABILITY: sink IS reachable in %d hops over %d wires -- the graph allows "
                      "this arc, so the fault is in the router search, not the model\n",
                      hops_to_sink, int(fseen.size()));
+        else if (fseen.size() >= cap)
+            log_info("  FORWARD REACHABILITY: INCONCLUSIVE -- hit the %d-wire cap without reaching the sink. "
+                     "Raise NEXTPNR_EXPLAIN_ARC_CAP; this is NOT evidence the sink is unreachable\n",
+                     int(cap));
         else
-            log_info("  FORWARD REACHABILITY: sink NOT reachable from source over %d wires -- the router is "
+            log_info("  FORWARD REACHABILITY: sink NOT reachable, search EXHAUSTED at %d wires -- the router is "
                      "correct to fail; the model or the availability rules forbid every path\n",
                      int(fseen.size()));
     }
