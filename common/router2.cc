@@ -42,6 +42,177 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// NEXTPNR_EXPLAIN_ARC=1: on a fatal routing failure, say WHY rather than just
+// that it happened.
+//
+// "Failed to route arc N of net X, from A to B" names the endpoints and stops.
+// That is enough to know a route is impossible and nothing about which of the
+// three possible reasons applies: the destination has no uphill pips at all
+// (a model or bel-pin problem), every uphill pip is occupied by another net
+// (real congestion), or every uphill pip is rejected by the architecture
+// itself (a bug in the availability rules, and invisible from outside).
+//
+// checkPipAvail() collapses the last two -- it returns false for an occupied
+// pip and for an arch-rejected one alike. getBoundPipNet() separates them: a
+// pip that is unavailable while bound to nothing was refused structurally, not
+// because something else got there first. That distinction is the whole point
+// of this function.
+//
+// Walks backwards from the sink, breadth-first, following only usable pips, so
+// the frontier it prints is exactly the boundary of what the router could
+// reach.
+static void explain_unroutable_arc(Context *ctx, NetInfo *net, const PortRef &user)
+{
+    WireId sink = ctx->getNetinfoSinkWire(net, user);
+    WireId source = ctx->getNetinfoSourceWire(net);
+
+    log_info("NEXTPNR_EXPLAIN_ARC: net '%s'\n", ctx->nameOf(net));
+    log_info("  source %s\n", ctx->nameOfWire(source));
+    log_info("  sink   %s\n", ctx->nameOfWire(sink));
+
+    // NEXTPNR_EXPLAIN_ARC=<n> sets the depth; =1 or unset means 4. The default
+    // is deliberately shallow -- a wide fanin explodes fast -- but the useful
+    // hop is often just past it, so it has to be reachable without a rebuild.
+    const char *depth_env = getenv("NEXTPNR_EXPLAIN_ARC");
+    int max_depth = (depth_env != nullptr && atoi(depth_env) > 1) ? atoi(depth_env) : 4;
+    const int max_lines = 400;
+    int lines = 0;
+
+    std::vector<std::pair<WireId, int>> frontier;
+    std::unordered_set<WireId> seen;
+    frontier.emplace_back(sink, 0);
+    seen.insert(sink);
+
+    for (size_t qi = 0; qi < frontier.size() && lines < max_lines; qi++) {
+        WireId w = frontier[qi].first;
+        int depth = frontier[qi].second;
+        if (depth > max_depth)
+            continue;
+
+        int n_uphill = 0, n_usable = 0, n_hard = 0, n_busy = 0;
+        for (auto pip : ctx->getPipsUphill(w)) {
+            n_uphill++;
+            WireId pw = ctx->getPipSrcWire(pip);
+            bool pip_avail = ctx->checkPipAvail(pip);
+            NetInfo *pip_net = ctx->getBoundPipNet(pip);
+            bool wire_avail = ctx->checkWireAvail(pw);
+            NetInfo *wire_net = ctx->getBoundWireNet(pw);
+
+            const char *why;
+            if (pip_avail && wire_avail) {
+                why = "usable";
+                n_usable++;
+            } else if (!pip_avail && pip_net == nullptr) {
+                // Unavailable but unoccupied: the architecture refused it.
+                why = "PIP REFUSED BY ARCH (unavailable, bound to nothing)";
+                n_hard++;
+            } else if (!pip_avail) {
+                why = "pip taken";
+                n_busy++;
+            } else {
+                why = "source wire taken";
+                n_busy++;
+            }
+
+            if (lines < max_lines) {
+                log_info("    d%d %s <- %s via %s : %s%s%s\n", depth, ctx->nameOfWire(w), ctx->nameOfWire(pw),
+                         ctx->nameOfPip(pip), why, (pip_net != nullptr) ? " by net " : "",
+                         (pip_net != nullptr) ? ctx->nameOf(pip_net)
+                                              : ((wire_net != nullptr && !wire_avail) ? ctx->nameOf(wire_net) : ""));
+                lines++;
+            }
+
+            // Symmetry check. This walk is BACKWARD (getPipsUphill); the router
+            // searches FORWARD (getPipsDownhill). If a pip is reachable one way
+            // and not the other, a path exists in this dump that the router can
+            // never find -- which looks exactly like "the graph is fine, routing
+            // just fails".
+            bool symmetric = false;
+            for (auto dn : ctx->getPipsDownhill(pw)) {
+                if (dn == pip) {
+                    symmetric = true;
+                    break;
+                }
+            }
+            if (!symmetric) {
+                log_info("    d%d  !! ASYMMETRIC: %s is uphill of %s but NOT downhill of %s\n", depth,
+                         ctx->nameOfPip(pip), ctx->nameOfWire(w), ctx->nameOfWire(pw));
+                lines++;
+            }
+
+            if (pip_avail && wire_avail && !seen.count(pw)) {
+                seen.insert(pw);
+                frontier.emplace_back(pw, depth + 1);
+            }
+        }
+
+        if (n_uphill == 0)
+            log_info("    d%d %s <- NOTHING: wire has no uphill pips at all\n", depth, ctx->nameOfWire(w));
+        else if (n_usable == 0)
+            log_info("    d%d %s <- DEAD END: %d uphill pips, %d refused by arch, %d taken\n", depth,
+                     ctx->nameOfWire(w), n_uphill, n_hard, n_busy);
+    }
+
+    log_info("  explored %d wires, printed %d edges\n", int(seen.size()), lines);
+
+    // Forward reachability under exactly the rules the router obeys.
+    //
+    // The walk above is backward and depth-limited, so "a usable path appeared"
+    // is suggestive but not proof. This is the decisive test, and it splits the
+    // diagnosis cleanly in two:
+    //
+    //   sink REACHED  -> the graph and the availability rules both permit this
+    //                    arc. The fault is in the router's search: cost,
+    //                    heuristic, bounding box, iteration limit.
+    //   sink UNREACHED-> the router is right to fail. Something in the model or
+    //                    in checkPipAvail/checkWireAvail forbids every path,
+    //                    and the backward walk only looked like it succeeded
+    //                    because it stopped short.
+    {
+        std::unordered_set<WireId> fseen;
+        std::vector<WireId> fq;
+        fq.push_back(source);
+        fseen.insert(source);
+        bool reached = false;
+        size_t idx = 0;
+        const size_t cap = 200000;
+        int hops_to_sink = -1;
+        std::unordered_map<WireId, int> depth_of;
+        depth_of[source] = 0;
+        while (idx < fq.size() && fseen.size() < cap && !reached) {
+            WireId w = fq[idx++];
+            int d = depth_of[w];
+            for (auto pip : ctx->getPipsDownhill(w)) {
+                if (!ctx->checkPipAvail(pip))
+                    continue;
+                WireId dw = ctx->getPipDstWire(pip);
+                if (!ctx->checkWireAvail(dw) && ctx->getBoundWireNet(dw) != net)
+                    continue;
+                if (fseen.count(dw))
+                    continue;
+                fseen.insert(dw);
+                depth_of[dw] = d + 1;
+                if (dw == sink) {
+                    reached = true;
+                    hops_to_sink = d + 1;
+                    break;
+                }
+                fq.push_back(dw);
+            }
+        }
+        if (reached)
+            log_info("  FORWARD REACHABILITY: sink IS reachable in %d hops over %d wires -- the graph allows "
+                     "this arc, so the fault is in the router search, not the model\n",
+                     hops_to_sink, int(fseen.size()));
+        else
+            log_info("  FORWARD REACHABILITY: sink NOT reachable from source over %d wires -- the router is "
+                     "correct to fail; the model or the availability rules forbid every path\n",
+                     int(fseen.size()));
+    }
+}
+
+
+
 namespace {
 struct Router2
 {
@@ -1008,10 +1179,13 @@ struct Router2
                                         int(i), ctx->nameOf(net), ctx->nameOfWire(ctx->getNetinfoSourceWire(net)),
                                         ctx->nameOfWire(ctx->getNetinfoSinkWire(net, net->users.at(i))));
                             have_failures = true;
-                        } else
+                        } else {
+                            if (getenv("NEXTPNR_EXPLAIN_ARC"))
+                                explain_unroutable_arc(ctx, net, net->users.at(i));
                             log_error("Failed to route arc %d of net '%s', from %s to %s.\n", int(i),
                                       ctx->nameOf(net), ctx->nameOfWire(ctx->getNetinfoSourceWire(net)),
                                       ctx->nameOfWire(ctx->getNetinfoSinkWire(net, net->users.at(i))));
+                        }
                     }
                 }
             }
