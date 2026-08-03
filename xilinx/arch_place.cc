@@ -340,7 +340,16 @@ bool Arch::xc7_logic_tile_valid(IdString tileType, LogicTileStatus &lts) const
             // frozen == stamped: bound STRENGTH_USER by the BEL-attr placer.
             // (A BEL *attribute* is NOT a reliable marker -- place_initial
             //  back-annotates one onto every nextpnr-placed user cell too.)
-            if (c->belStrength < STRENGTH_STRONG) {
+            //
+            // The threshold must be STRENGTH_USER, not STRENGTH_STRONG: the
+            // heap legaliser's chain path and the post-place repair both bind
+            // ordinary user clusters (LUT+FF pairs) with STRENGTH_STRONG, so
+            // testing against STRONG made every tile filled by chain-placed
+            // clusters "frozen" -- skipping ALL validation, control sets
+            // included.  That is how mixed-clock slices shipped to the
+            // router: the legaliser's own isBelLocationValid() call hit this
+            // fast-path and returned true without looking.
+            if (c->belStrength < STRENGTH_USER) {
                 all_frozen = false;
                 break;
             }
